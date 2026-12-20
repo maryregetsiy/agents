@@ -7,9 +7,21 @@ mkdir -p "$DEST"
 cp "$SRC/guard.js" "$DEST/guard.js"
 
 # Правила экономии -> ~/.claude/CLAUDE.md (один раз)
+# При обновлении старый блок правил заменяется новым, остальной текст не трогаем
 MD="$HOME/.claude/CLAUDE.md"
 touch "$MD"
-if ! grep -q "Usage Guard" "$MD"; then printf '\n' >> "$MD"; cat "$SRC/rules.md" >> "$MD"; fi
+node - "$MD" "$SRC/rules.md" <<'JS'
+const fs = require('fs'); const [md, rules] = process.argv.slice(2);
+const lines = fs.readFileSync(md, 'utf8').split('\n');
+const i = lines.findIndex(l => l.startsWith('# ') && l.includes('(Usage Guard)'));
+if (i >= 0) {
+  let j = i + 1;
+  while (j < lines.length && (lines[j].trim() === '' || lines[j].startsWith('- '))) j++;
+  lines.splice(i, j - i);
+}
+const rest = lines.join('\n').replace(/\s+$/, '');
+fs.writeFileSync(md, (rest ? rest + '\n\n' : '') + fs.readFileSync(rules, 'utf8'));
+JS
 
 # Строка статуса и хук -> ~/.claude/settings.json (остальные настройки не трогаем)
 node - "$HOME/.claude/settings.json" "$DEST/guard.js" <<'JS'

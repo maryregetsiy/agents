@@ -11,6 +11,8 @@ const CFG = {
   weekBlock: 97,       // % недельного лимита: блокировать
   paceMargin: 10,      // на сколько % можно обгонять «равномерный» темп недели
   forceWord: '!force', // начните запрос с этого слова, чтобы обойти блок
+  rateWindow5hMin: 60, // за сколько минут смотреть темп 5-часового окна
+  rateWindowWeekH: 72, // за сколько часов смотреть темп недели
 };
 // ========================================
 
@@ -32,7 +34,41 @@ function weekPace(resetsAt) {
   return Math.max(0, Math.min(100, elapsed / (7 * 864e5) * 100));
 }
 
-function assess(s) {
+// Хвост лога (последние ~512 КБ), чтобы не читать файл целиком
+function readLog(maxBytes = 512 * 1024) {
+  try {
+    const size = fs.statSync(LOG).size, start = Math.max(0, size - maxBytes);
+    const fd = fs.openSync(LOG, 'r'), buf = Buffer.alloc(size - start);
+    fs.readSync(fd, buf, 0, buf.length, start); fs.closeSync(fd);
+    const lines = buf.toString('utf8').split('\n'); if (start > 0) lines.shift();
+    return lines.map(l => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+  } catch { return []; }
+}
+
+// Темп расхода (% в час) по замерам одного окна: идём назад, пока не встретим сброс
+function rate(rows, key, cur, now, windowMs) {
+  const pts = rows.filter(r => r[key] != null && r.t <= now).sort((a, b) => a.t - b.t);
+  pts.push({ t: now, [key]: cur });
+  let i = pts.length - 1;
+  while (i > 0 && pts[i - 1][key] <= pts[i][key] && now - pts[i - 1].t <= windowMs) i--;
+  const span = now - pts[i].t;
+  if (span < Math.min(windowMs / 6, 3 * 36e5)) return null; // мало данных
+  return (cur - pts[i][key]) / (span / 36e5);
+}
+
+// Прогноз: когда кончится лимит при текущем темпе и успеет ли он до сброса
+function forecast(s, rows) {
+  const now = s.t || Date.now(), res = {};
+  for (const [key, resetsKey, win] of [['five', 'fiveResets', CFG.rateWindow5hMin * 6e4], ['week', 'weekResets', CFG.rateWindowWeekH * 36e5]]) {
+    const cur = s[key]; if (cur == null) continue;
+    const r = rate(rows, key, cur, now, win), resetIn = toMs(s[resetsKey]) ? toMs(s[resetsKey]) - now : null;
+    const etaMs = r && r > 0 ? (100 - cur) / r * 36e5 : null;
+    res[key] = { rate: r, etaMs, resetIn, short: etaMs != null && resetIn != null && etaMs < resetIn };
+  }
+  return res;
+}
+
+function assess(s, fc = {}) {
   const f = s.five, w = s.week, pace = weekPace(s.weekResets);
   const out = { level: 'ok', msgs: [] };
   const bump = (lvl) => { const o = { ok: 0, warn: 1, block: 2 }; if (o[lvl] > o[out.level]) out.level = lvl; };
@@ -41,11 +77,15 @@ function assess(s) {
   if (w != null && w >= CFG.weekBlock) { bump('block'); out.msgs.push(`недельный лимит ${w}% — сброс через ${fmtLeft(toMs(s.weekResets) - Date.now())}`); }
   else if (w != null && w >= CFG.weekWarn) { bump('warn'); out.msgs.push(`недельный лимит ${w}%`); }
   else if (w != null && pace != null && w > pace + CFG.paceMargin) { bump('warn'); out.msgs.push(`неделя: потрачено ${w}%, а по плану ~${Math.round(pace)}% — тратите быстрее, чем нужно, чтобы дотянуть до конца недели`); }
+  if (out.level !== 'block') {
+    if (fc.five && fc.five.short) { bump('warn'); out.msgs.push(`при текущем темпе (${fc.five.rate.toFixed(0)}%/ч) 5-часовой лимит кончится через ${fmtLeft(fc.five.etaMs)}, а сброс только через ${fmtLeft(fc.five.resetIn)}`); }
+    if (fc.week && fc.week.short) { bump('warn'); out.msgs.push(`при темпе последних дней недельный лимит кончится через ${fmtLeft(fc.week.etaMs)}, а сброс только через ${fmtLeft(fc.week.resetIn)}`); }
+  }
   return out;
 }
 
 const mode = process.argv[2];
-const input = readStdin();
+const input = mode === 'report' ? {} : readStdin();
 
 if (mode === 'statusline') {
   const rl = input.rate_limits || {};
@@ -65,10 +105,11 @@ if (mode === 'statusline') {
     const last = lines.length ? JSON.parse(lines[lines.length - 1]) : null;
     if (!last || last.session !== s.session || s.t - last.t > 5 * 6e4) fs.appendFileSync(LOG, JSON.stringify(s) + '\n');
   } catch {}
-  const a = assess(s), icon = { ok: '🟢', warn: '🟡', block: '🔴' }[a.level];
+  const fc = forecast(s, readLog()), a = assess(s, fc), icon = { ok: '🟢', warn: '🟡', block: '🔴' }[a.level];
   const parts = [icon, s.model || ''];
-  if (s.five != null) parts.push(`5ч:${Math.round(s.five)}%`);
-  if (s.week != null) { const p = weekPace(s.weekResets); parts.push(`нед:${Math.round(s.week)}%` + (p != null ? `/план ${Math.round(p)}%` : '')); }
+  const eta = (x) => x && x.short ? `⏳${fmtLeft(x.etaMs)}` : '';
+  if (s.five != null) parts.push(`5ч:${Math.round(s.five)}%` + eta(fc.five));
+  if (s.week != null) { const p = weekPace(s.weekResets); parts.push(`нед:${Math.round(s.week)}%` + (p != null ? `/план ${Math.round(p)}%` : '') + eta(fc.week)); }
   if (s.ctx != null) parts.push(`контекст:${Math.round(s.ctx)}%`);
   if (s.cost != null) parts.push(`$${s.cost.toFixed(2)}`);
   if (s.five == null && s.week == null) parts.push('(лимиты не переданы — см. /usage)');
@@ -78,7 +119,7 @@ if (mode === 'statusline') {
 else if (mode === 'prompt') {
   const s = readState();
   if (!s.t || Date.now() - s.t > 30 * 6e4) process.exit(0); // данных нет/устарели — не мешаем
-  const a = assess(s);
+  const fc = forecast(s, readLog()), a = assess(s, fc);
   const prompt = (input.prompt || '').trim();
   if (a.level === 'block' && !prompt.startsWith(CFG.forceWord)) {
     process.stderr.write(`⛔ Usage Guard остановил запрос: ${a.msgs.join('; ')}.\nПодождите сброса или начните запрос с "${CFG.forceWord}", если это срочно.`);
@@ -86,24 +127,49 @@ else if (mode === 'prompt') {
   }
   if (a.level !== 'ok') {
     process.stdout.write(`[Usage Guard] Лимиты на исходе: ${a.msgs.join('; ')}. Режим строгой экономии: отвечай кратко, не запускай субагентов, не читай файлы целиком без нужды, не делай необязательных проверок и скриншотов; если задача большая — сначала предложи пользователю перенести её или сделать на Sonnet/Haiku.`);
+  } else {
+    // Короткая сводка бюджета, чтобы Claude мог прикинуть, влезет ли задача
+    const b = [];
+    if (s.five != null) { const x = []; if (toMs(s.fiveResets)) x.push(`сброс через ${fmtLeft(toMs(s.fiveResets) - Date.now())}`); if (fc.five && fc.five.rate != null) x.push(`темп ~${fc.five.rate.toFixed(0)}%/ч`); b.push(`5ч: ${Math.round(s.five)}%` + (x.length ? ` (${x.join(', ')})` : '')); }
+    if (s.week != null) { const p = weekPace(s.weekResets); b.push(`неделя: ${Math.round(s.week)}%${p != null ? ` при плане ~${Math.round(p)}%` : ''}`); }
+    if (b.length) process.stdout.write(`Бюджет лимитов (Usage Guard): ${b.join('; ')}. Перед крупной задачей прикинь её цену в % и сравни с остатком.`);
   }
 }
 
 else if (mode === 'report') {
   if (!fs.existsSync(LOG)) { console.log('Лог пуст — поработайте в Claude Code со включённой строкой статуса.'); process.exit(0); }
-  const rows = fs.readFileSync(LOG, 'utf8').trim().split('\n').map(l => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
-  const byDay = {};
+  const rows = readLog(8 * 1024 * 1024).sort((a, b) => a.t - b.t);
+  const byDay = {}, prev = {};
+  const dayKey = (t) => { const d = new Date(t); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
+  const hot = new Array(24).fill(0);
   for (const r of rows) {
-    const d = new Date(r.t).toISOString().slice(0, 10);
-    const D = byDay[d] ||= { sessions: {}, maxWeek: null, max5: null, models: {} };
+    const d = dayKey(r.t);
+    const D = byDay[d] ||= { sessions: {}, maxWeek: null, max5: null, models: {}, spent: 0, dow: new Date(r.t).getDay() };
     D.sessions[r.session] = Math.max(D.sessions[r.session] || 0, r.cost || 0);
-    if (r.week != null) D.maxWeek = Math.max(D.maxWeek ?? 0, r.week);
-    if (r.five != null) D.max5 = Math.max(D.max5 ?? 0, r.five);
+    if (r.week != null) {
+      D.maxWeek = Math.max(D.maxWeek ?? 0, r.week);
+      if (prev.week != null && r.week >= prev.week) D.spent += r.week - prev.week; // падение = сброс недели
+      prev.week = r.week;
+    }
+    if (r.five != null) { D.max5 = Math.max(D.max5 ?? 0, r.five); if (r.five >= CFG.fiveHourWarn) hot[new Date(r.t).getHours()]++; }
     if (r.model) D.models[r.model] = (D.models[r.model] || 0) + 1;
   }
-  console.log('Дата        Сессий  ~$ (экв.)  Пик 5ч  Неделя  Модели');
+  console.log('Дата        Сессий  ~$ (экв.)  Пик 5ч  Неделя  +нед.%  Модели');
   for (const [d, D] of Object.entries(byDay).sort()) {
     const cost = Object.values(D.sessions).reduce((a, b) => a + b, 0);
-    console.log(`${d}  ${String(Object.keys(D.sessions).length).padStart(6)}  ${cost.toFixed(2).padStart(9)}  ${String(D.max5 ?? '-').padStart(6)}  ${String(D.maxWeek ?? '-').padStart(6)}  ${Object.keys(D.models).join(', ')}`);
+    console.log(`${d}  ${String(Object.keys(D.sessions).length).padStart(6)}  ${cost.toFixed(2).padStart(9)}  ${String(D.max5 ?? '-').padStart(6)}  ${String(D.maxWeek ?? '-').padStart(6)}  ${D.spent.toFixed(0).padStart(6)}  ${Object.keys(D.models).join(', ')}`);
+  }
+  // Тенденции
+  const days = Object.values(byDay), names = ['вс', 'пн', 'вт', 'ср', 'чт', 'пт', 'сб'];
+  const avg = days.length ? days.reduce((a, D) => a + D.spent, 0) / days.length : 0;
+  console.log(`\nСредний расход недельного лимита: ${avg.toFixed(1)}% в день (равномерно можно ~14.3%).`);
+  const dowAvg = names.map((n, i) => { const ds = days.filter(D => D.dow === i); return ds.length ? `${n} ${(ds.reduce((a, D) => a + D.spent, 0) / ds.length).toFixed(0)}%` : null; }).filter(Boolean);
+  if (dowAvg.length) console.log(`По дням недели: ${dowAvg.join(' · ')}`);
+  const hotHours = hot.map((c, h) => [h, c]).filter(([, c]) => c > 0).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([h]) => `${h}:00`);
+  if (hotHours.length) console.log(`Чаще всего упираетесь в 5-часовой лимит около: ${hotHours.join(', ')}`);
+  const last = rows.filter(r => r.week != null).pop();
+  if (last) {
+    const fc = forecast({ ...last, t: Date.now() }, rows).week;
+    if (fc && fc.etaMs != null) console.log(fc.short ? `⚠️ При темпе последних дней недельный лимит кончится через ${fmtLeft(fc.etaMs)}, а сброс через ${fmtLeft(fc.resetIn)}.` : `✓ При темпе последних дней недельного лимита хватит до сброса (${fmtLeft(fc.resetIn)}).`);
   }
 }
