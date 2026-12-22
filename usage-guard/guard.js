@@ -13,6 +13,7 @@ const CFG = {
   forceWord: '!force', // начните запрос с этого слова, чтобы обойти блок
   notify: true,        // присылать уведомления на рабочий стол (macOS / Linux)
   notifyRepeatMin: 30, // повторять то же предупреждение не чаще, чем раз в N минут
+  phonePush: true,     // просить Claude прислать push в приложение Claude (нужен Remote Control)
   rateWindow5hMin: 60, // за сколько минут смотреть темп 5-часового окна
   rateWindowWeekH: 72, // за сколько часов смотреть темп недели
 };
@@ -22,6 +23,7 @@ const DIR = path.join(os.homedir(), '.claude', 'usage-guard');
 const STATE = path.join(DIR, 'state.json');
 const LOG = path.join(DIR, 'log.jsonl');
 const NOTIFY = path.join(DIR, 'notify.json');
+const PUSH = path.join(DIR, 'push.json');
 fs.mkdirSync(DIR, { recursive: true });
 
 const readStdin = () => { try { return JSON.parse(fs.readFileSync(0, 'utf8') || '{}'); } catch { return {}; } };
@@ -147,6 +149,15 @@ else if (mode === 'prompt') {
   }
   if (a.level !== 'ok') {
     process.stdout.write(`[Usage Guard] Лимиты на исходе: ${a.msgs.join('; ')}. Режим строгой экономии: отвечай кратко, не запускай субагентов, не читай файлы целиком без нужды, не делай необязательных проверок и скриншотов; если задача большая — сначала предложи пользователю перенести её или сделать на Sonnet/Haiku.`);
+    // Push в приложение Claude: только для нового предупреждения, не на каждый запрос
+    if (CFG.phonePush) {
+      const key = a.level + ':' + [fc.five && fc.five.short, fc.week && fc.week.short].join(',') + ':' + a.msgs.length;
+      let last = {}; try { last = JSON.parse(fs.readFileSync(PUSH, 'utf8')); } catch {}
+      if (last.key !== key || Date.now() - last.t > CFG.notifyRepeatMin * 6e4) {
+        fs.writeFileSync(PUSH, JSON.stringify({ key, t: Date.now() }));
+        process.stdout.write(` Это новое предупреждение: в начале ответа один раз вызови PushNotification с текстом «Usage Guard: ${a.msgs[0].slice(0, 150)}».`);
+      }
+    }
   } else {
     // Короткая сводка бюджета, чтобы Claude мог прикинуть, влезет ли задача
     const b = [];
