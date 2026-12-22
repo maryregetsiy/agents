@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Usage Guard для Claude Code: следит за лимитами и не даёт сжечь их раньше времени.
-// Режимы: statusline | prompt | report
+// Режимы: statusline | prompt | report | test-notify
 const fs = require('fs'), path = require('path'), os = require('os');
 
 // ===== НАСТРОЙКИ (меняйте под себя) =====
@@ -11,6 +11,8 @@ const CFG = {
   weekBlock: 97,       // % недельного лимита: блокировать
   paceMargin: 10,      // на сколько % можно обгонять «равномерный» темп недели
   forceWord: '!force', // начните запрос с этого слова, чтобы обойти блок
+  notify: true,        // присылать уведомления на рабочий стол (macOS / Linux)
+  notifyRepeatMin: 30, // повторять то же предупреждение не чаще, чем раз в N минут
   rateWindow5hMin: 60, // за сколько минут смотреть темп 5-часового окна
   rateWindowWeekH: 72, // за сколько часов смотреть темп недели
 };
@@ -19,6 +21,7 @@ const CFG = {
 const DIR = path.join(os.homedir(), '.claude', 'usage-guard');
 const STATE = path.join(DIR, 'state.json');
 const LOG = path.join(DIR, 'log.jsonl');
+const NOTIFY = path.join(DIR, 'notify.json');
 fs.mkdirSync(DIR, { recursive: true });
 
 const readStdin = () => { try { return JSON.parse(fs.readFileSync(0, 'utf8') || '{}'); } catch { return {}; } };
@@ -84,8 +87,24 @@ function assess(s, fc = {}) {
   return out;
 }
 
+// Уведомление на рабочий стол: только когда предупреждение новое или прошло notifyRepeatMin
+function notify(a, fc) {
+  if (!CFG.notify || a.level === 'ok') return;
+  const key = a.level + ':' + [fc.five && fc.five.short, fc.week && fc.week.short].join(',') + ':' + a.msgs.length;
+  let last = {}; try { last = JSON.parse(fs.readFileSync(NOTIFY, 'utf8')); } catch {}
+  if (last.key === key && Date.now() - last.t < CFG.notifyRepeatMin * 6e4) return;
+  fs.writeFileSync(NOTIFY, JSON.stringify({ key, t: Date.now() }));
+  const title = a.level === 'block' ? '⛔ Usage Guard: лимит почти исчерпан' : '⚠️ Usage Guard: притормозите';
+  const text = a.msgs.join('; ').slice(0, 240);
+  const { spawn } = require('child_process');
+  const run = (cmd, args) => { try { spawn(cmd, args, { detached: true, stdio: 'ignore' }).on('error', () => {}).unref(); } catch {} };
+  if (process.platform === 'darwin')
+    run('osascript', ['-e', 'on run argv', '-e', 'display notification (item 2 of argv) with title (item 1 of argv) sound name "Glass"', '-e', 'end run', title, text]);
+  else if (process.platform === 'linux') run('notify-send', [title, text]);
+}
+
 const mode = process.argv[2];
-const input = mode === 'report' ? {} : readStdin();
+const input = (mode === 'report' || mode === 'test-notify') ? {} : readStdin();
 
 if (mode === 'statusline') {
   const rl = input.rate_limits || {};
@@ -106,6 +125,7 @@ if (mode === 'statusline') {
     if (!last || last.session !== s.session || s.t - last.t > 5 * 6e4) fs.appendFileSync(LOG, JSON.stringify(s) + '\n');
   } catch {}
   const fc = forecast(s, readLog()), a = assess(s, fc), icon = { ok: '🟢', warn: '🟡', block: '🔴' }[a.level];
+  notify(a, fc);
   const parts = [icon, s.model || ''];
   const eta = (x) => x && x.short ? `⏳${fmtLeft(x.etaMs)}` : '';
   if (s.five != null) parts.push(`5ч:${Math.round(s.five)}%` + eta(fc.five));
@@ -134,6 +154,12 @@ else if (mode === 'prompt') {
     if (s.week != null) { const p = weekPace(s.weekResets); b.push(`неделя: ${Math.round(s.week)}%${p != null ? ` при плане ~${Math.round(p)}%` : ''}`); }
     if (b.length) process.stdout.write(`Бюджет лимитов (Usage Guard): ${b.join('; ')}. Перед крупной задачей прикинь её цену в % и сравни с остатком.`);
   }
+}
+
+else if (mode === 'test-notify') {
+  try { fs.unlinkSync(NOTIFY); } catch {}
+  notify({ level: 'warn', msgs: ['это проверка — уведомления работают'] }, {});
+  console.log('Отправлено тестовое уведомление.');
 }
 
 else if (mode === 'report') {
